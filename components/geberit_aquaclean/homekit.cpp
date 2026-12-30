@@ -210,21 +210,21 @@ bool AquaCleanHub::homekit_notify_qr_(bool show) {
     title = LT("AquaClean: pair with HomeKit");
     message = hk_intro(false) + "\n### " + hk_code_shown + "\n![QR](data:image/svg+xml;base64," +
               base64_encode(reinterpret_cast<const uint8_t *>(svg.data()), svg.size()) + ")";
-    req.service = StringRef("persistent_notification.create");
+    req.service = decltype(req.service)(StringRef("persistent_notification.create"));
     req.data.init(3);
     auto &t = req.data.emplace_back();
-    t.key = StringRef("title");
-    t.value = StringRef(title);
+    t.key = decltype(t.key)(StringRef("title"));
+    t.value = decltype(t.value)(StringRef(title));
     auto &m = req.data.emplace_back();
-    m.key = StringRef("message");
-    m.value = StringRef(message);
+    m.key = decltype(m.key)(StringRef("message"));
+    m.value = decltype(m.value)(StringRef(message));
   } else {
-    req.service = StringRef("persistent_notification.dismiss");
+    req.service = decltype(req.service)(StringRef("persistent_notification.dismiss"));
     req.data.init(1);
   }
   auto &n = req.data.emplace_back();
-  n.key = StringRef("notification_id");
-  n.value = StringRef("aquaclean_homekit");
+  n.key = decltype(n.key)(StringRef("notification_id"));
+  n.value = decltype(n.value)(StringRef("aquaclean_homekit"));
   api::global_api_server->send_homeassistant_action(req);
   if (show) ESP_LOGI(TAG, LT("HomeKit: QR code also pushed to Home Assistant (needs the device-actions permission)"));
   return true;

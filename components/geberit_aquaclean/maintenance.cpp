@@ -93,16 +93,19 @@ void AquaCleanHub::maintenance_show_(bool show) {
   // another device while it is hidden. The list must keep its length: the API sends all ESPHOME_DEVICE_COUNT
   // entries, and a missing one goes out as an empty device that Home Assistant names like the ESP itself.
   if (this->maint_device_ != nullptr) {
-    auto &devices = const_cast<StaticVector<Device *, ESPHOME_DEVICE_COUNT> &>(App.get_devices());
-    static int slot = -1;
+    static const uint32_t OWN_ID = this->maint_device_->get_device_id();
+    static const char *const OWN_NAME = this->maint_device_->get_name();
     Device *other = nullptr;
-    for (size_t i = 0; i < devices.size(); i++) {
-      if (devices[i] == this->maint_device_)
-        slot = static_cast<int>(i);
-      else if (other == nullptr)
-        other = devices[i];
+    for (auto *device : App.get_devices()) {
+      if (device != this->maint_device_) {
+        other = device;
+        break;
+      }
     }
-    if (slot >= 0 && other != nullptr) devices[slot] = show ? this->maint_device_ : other;
+    if (other != nullptr) {
+      this->maint_device_->set_device_id(show ? OWN_ID : other->get_device_id());
+      this->maint_device_->set_name(show ? OWN_NAME : other->get_name());
+    }
   }
 #endif
 #ifdef USE_API
@@ -234,17 +237,17 @@ void AquaCleanHub::maintenance_notice_() {
   if (api::global_api_server != nullptr && api::global_api_server->is_connected()) {
     const std::string title = LT("AquaClean: physical maintenance switched on");
     api::HomeassistantActionRequest req;
-    req.service = StringRef("persistent_notification.create");
+    req.service = decltype(req.service)(StringRef("persistent_notification.create"));
     req.data.init(3);
     auto &t = req.data.emplace_back();
-    t.key = StringRef("title");
-    t.value = StringRef(title);
+    t.key = decltype(t.key)(StringRef("title"));
+    t.value = decltype(t.value)(StringRef(title));
     auto &m = req.data.emplace_back();
-    m.key = StringRef("message");
-    m.value = StringRef(body);
+    m.key = decltype(m.key)(StringRef("message"));
+    m.value = decltype(m.value)(StringRef(body));
     auto &n = req.data.emplace_back();
-    n.key = StringRef("notification_id");
-    n.value = StringRef("aquaclean_maintenance");
+    n.key = decltype(n.key)(StringRef("notification_id"));
+    n.value = decltype(n.value)(StringRef("aquaclean_maintenance"));
     api::global_api_server->send_homeassistant_action(req);
     return;
   }

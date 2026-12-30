@@ -15,7 +15,8 @@
 #include "esphome/components/mqtt/mqtt_client.h"
 #endif
 #include "esphome/core/application.h"
-#include "mbedtls/aes.h"
+#include "esphome/components/ble_device_base/ble_aes_ccm.h"
+#include "esphome/core/alloc_helpers.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 
@@ -388,11 +389,7 @@ int8_t AquaCleanHub::rpa_owner_(uint64_t address) {
   const uint32_t hash = static_cast<uint32_t>(address & 0xFFFFFF);
   for (uint8_t u = 0; u < MAX_USERS && owner < 0; u++) {
     if (this->irks_[u].magic != IRK_MAGIC) continue;
-    mbedtls_aes_context ctx;
-    mbedtls_aes_init(&ctx);
-    mbedtls_aes_setkey_enc(&ctx, this->irks_[u].key, 128);
-    mbedtls_aes_crypt_ecb(&ctx, MBEDTLS_AES_ENCRYPT, in, out);
-    mbedtls_aes_free(&ctx);
+    ble_device_base::aes128_encrypt_block(this->irks_[u].key, in, out);
     if (((uint32_t(out[13]) << 16) | (uint32_t(out[14]) << 8) | out[15]) == hash) owner = static_cast<int8_t>(u);
   }
   this->rpa_cache_[this->rpa_next_] = {address, owner};
@@ -430,17 +427,17 @@ void AquaCleanHub::show_irk_(uint8_t u) {
     const std::string message = std::string(body) + "\n\n`" + key + "`";
     const std::string id = str_sprintf("aquaclean_irk_%u", u + 1);
     api::HomeassistantActionRequest req;
-    req.service = StringRef("persistent_notification.create");
+    req.service = decltype(req.service)(StringRef("persistent_notification.create"));
     req.data.init(3);
     auto &t = req.data.emplace_back();
-    t.key = StringRef("title");
-    t.value = StringRef(title);
+    t.key = decltype(t.key)(StringRef("title"));
+    t.value = decltype(t.value)(StringRef(title));
     auto &m = req.data.emplace_back();
-    m.key = StringRef("message");
-    m.value = StringRef(message);
+    m.key = decltype(m.key)(StringRef("message"));
+    m.value = decltype(m.value)(StringRef(message));
     auto &n = req.data.emplace_back();
-    n.key = StringRef("notification_id");
-    n.value = StringRef(id);
+    n.key = decltype(n.key)(StringRef("notification_id"));
+    n.value = decltype(n.value)(StringRef(id));
     api::global_api_server->send_homeassistant_action(req);
     ESP_LOGI(TAG, LT("%s: IRK sent to Home Assistant as a notification"), ob(who));
     return;
