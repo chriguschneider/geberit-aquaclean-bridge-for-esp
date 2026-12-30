@@ -22,22 +22,31 @@ esphome:
   devices:
     - id: aquaclean_toilet
       name: AquaClean Toilet
+      relation: child
     - id: aquaclean_session
       name: Active session
+      relation: child
     - id: aquaclean_maintenance
       name: Physical maintenance
+      relation: child
     - id: aquaclean_profile_1
       name: User profile 1
+      relation: child
     - id: aquaclean_profile_2
       name: User profile 2
+      relation: child
     - id: aquaclean_profile_3
       name: User profile 3
+      relation: child
     - id: aquaclean_profile_4
       name: User profile 4
+      relation: child
     - id: aquaclean_profile_5
       name: User profile 5
+      relation: child
     - id: aquaclean_profile_6
       name: User profile 6
+      relation: child
 
 # Pairing with the toilet and the remote control: Just Works (no PIN), with bonding.
 # Connections: toilet, remote control and app at the same time.
