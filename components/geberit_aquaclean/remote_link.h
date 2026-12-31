@@ -23,6 +23,29 @@ namespace esphome::geberit_aquaclean {
 
 class AquaCleanHub;
 
+/// Attributes of the remote control that the bridge uses. Their handles differ between remote control models.
+enum RemoteAttr : uint8_t {
+  RA_BUTTONS = 0,
+  RA_CCCD_BUTTONS,
+  RA_NOTIFY2,
+  RA_CCCD_NOTIFY2,
+  RA_SCREEN,
+  RA_26,
+  RA_28,
+  RA_STATUS,
+  RA_38,
+  RA_3A,
+  RA_3C,
+  RA_COUNT,
+};
+
+/// Learned once from the paired remote control and stored: attribute handles and Device Information values
+struct RemoteLayout {
+  uint16_t handles[RA_COUNT];
+  uint8_t dis_len[7];
+  uint8_t dis[7][24];
+};
+
 /**
  * Everything that is not the app-protocol client:
  *
@@ -104,6 +127,7 @@ class RemoteLink : public Component, public esp32_ble_tracker::ESPBTDeviceListen
   bool is_remote_(const uint8_t *bda) const;
   void start_advertising_();
   void apply_adv_data_();
+  void set_toilet_model(const uint8_t *model);
   void restore_bond_();
   void begin_session_();
   void write_cccd_(uint16_t handle);
@@ -111,6 +135,25 @@ class RemoteLink : public Component, public esp32_ble_tracker::ESPBTDeviceListen
   void on_button_(uint8_t code, uint8_t state);
   void set_remote_connected_(bool v);
   void reset_link_();
+
+  // Learning the layout of the remote control (remote_layout.cpp)
+  void layout_setup_();
+  void layout_loop_(uint32_t now);
+  bool layout_read_event_(esp_ble_gattc_cb_param_t *param);
+  void layout_finish_();
+  uint16_t handle_(RemoteAttr a) const { return this->layout_.handles[a]; }
+  RemoteLayout layout_{};
+  bool layout_known_{false};
+  ESPPreferenceObject layout_pref_;
+  uint8_t probe_phase_{0};  // 0 Device Information, 1 characteristics, 2 descriptors
+  uint8_t probe_index_{0};
+  uint8_t probe_errors_{0};
+  uint16_t probe_cursor_{1};
+  uint32_t probe_at_{0};
+  uint32_t probe_busy_since_{0};
+  RemoteLayout probe_{};
+  uint16_t probe_cccd_[12]{};
+  uint8_t probe_cccd_count_{0};
 
   // IRK capture (irk_capture.cpp)
   void irk_begin_();
@@ -226,6 +269,10 @@ class RemoteLink : public Component, public esp32_ble_tracker::ESPBTDeviceListen
   uint32_t pair_toilet_until_{0};
   uint32_t pair_toilet_next_{0};
   bool pair_wait_aa_{false};
+  uint8_t pair_try_{0};             // connections in the current pairing window
+  uint32_t toilet_read_at_{0};      // first Device Information read on this connection
+  bool own_identity_{false};        // answer the toilet with the Device Information of the real remote control
+  ESPPreferenceObject identity_pref_;
   bool listener_registered_{false};
   bool toilet_read_seen_{false};
   int toilet_adv_mode_{-1};

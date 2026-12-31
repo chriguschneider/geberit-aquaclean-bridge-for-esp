@@ -24,7 +24,7 @@ namespace esphome::geberit_aquaclean {
 static const char *const TAG = "geberit_aquaclean.toilet";
 
 static const uint16_t TOILET_GATTS_APP_ID = 0x7B;
-static const uint32_t TOILET_PAIRING_WINDOW = 180000;
+static const uint32_t TOILET_PAIRING_WINDOW = 240000;
 
 // --- UUIDs, in byte order as on air (little endian) ---
 static const uint16_t UUID_DIS = 0x180A;
@@ -101,13 +101,13 @@ struct CharDef {
   uint8_t val_idx;  // index in gatts_handles_[svc]
 };
 static const CharDef CHARS[] = {
-    {0, 0x2A29, nullptr, PROP_R, false, false, 2},
+    {0, 0x2A29, nullptr, PROP_R, false, true, 2},
     {0, 0x2A24, nullptr, PROP_R, false, true, 4},
-    {0, 0x2A25, nullptr, PROP_R, false, false, 6},
-    {0, 0x2A27, nullptr, PROP_R, false, false, 8},
-    {0, 0x2A26, nullptr, PROP_R, false, false, 10},
-    {0, 0x2A28, nullptr, PROP_R, false, false, 12},
-    {0, 0x2A23, nullptr, PROP_R, false, false, 14},
+    {0, 0x2A25, nullptr, PROP_R, false, true, 6},
+    {0, 0x2A27, nullptr, PROP_R, false, true, 8},
+    {0, 0x2A26, nullptr, PROP_R, false, true, 10},
+    {0, 0x2A28, nullptr, PROP_R, false, true, 12},
+    {0, 0x2A23, nullptr, PROP_R, false, true, 14},
     {1, 0, CHR_BUTTONS, PROP_RN, true, false, 2},
     {2, 0, CHR_0021, PROP_RN, true, false, 2},
     {2, 0, CHR_0024, PROP_RWW, false, false, 5},
@@ -155,12 +155,12 @@ static void create_service(esp_gatt_if_t gatts_if, uint8_t svc) {
 struct ForwardDef {
   uint8_t svc;
   uint8_t idx;
-  uint16_t remote_handle;
+  RemoteAttr attr;
   bool with_response;
 };
 static const ForwardDef FORWARDS[] = {
-    {2, 5, 0x0024, false}, {2, 7, 0x0026, false}, {2, 9, 0x0028, false}, {2, 11, 0x002a, false},
-    {3, 2, 0x0038, false}, {3, 4, 0x003a, true},  {3, 6, 0x003c, true},
+    {2, 5, RA_SCREEN, false}, {2, 7, RA_26, false}, {2, 9, RA_28, false}, {2, 11, RA_STATUS, false},
+    {3, 2, RA_38, false},     {3, 4, RA_3A, true},  {3, 6, RA_3C, true},
 };
 
 static std::string hex_of(const uint8_t *d, uint16_t len) {
@@ -173,6 +173,15 @@ static std::string hex_of(const uint8_t *d, uint16_t len) {
   if (len > 24) s += "..";
   return s;
 }
+
+// How to ask for pairing, one entry per connection in the pairing window: whose Device Information the toilet
+// reads, and how long after that read the ESP asks
+struct PairTry {
+  bool own_identity;
+  uint16_t delay;
+};
+static const PairTry PAIR_TRIES[] = {{true, 0}, {true, 500}, {true, 1500}, {false, 500}, {false, 1500}, {true, 4000}};
+static const uint8_t PAIR_TRY_COUNT = sizeof(PAIR_TRIES) / sizeof(PAIR_TRIES[0]);
 
 // ---------------------------------------------------------------------------------------------------
 // Pairing with the toilet as remote control
@@ -204,6 +213,7 @@ void RemoteLink::start_toilet_pairing() {
   this->pair_toilet_until_ = millis() + TOILET_PAIRING_WINDOW;
   this->pair_toilet_next_ = 0;
   this->pair_wait_aa_ = true;
+  this->pair_try_ = 0;
   this->toilet_read_seen_ = false;
   if (this->hub_ != nullptr && this->hub_->parent() != nullptr) {
     // Do not connect before the toilet opens its pairing window (manufacturer data starts with aa)
@@ -224,6 +234,8 @@ bool RemoteLink::parse_device(const esp32_ble_tracker::ESPBTDevice &device) {
   int mode = -1;
   for (const auto &m : device.get_manufacturer_datas()) {
     mode = m.uuid.get_uuid().uuid.uuid16 & 0xFF;  // first byte of the manufacturer data
+    if (m.data.size() >= 6 && m.data[1] == '1' && m.data[2] == '4' && m.data[3] == '6')
+      this->set_toilet_model(m.data.data() + 1);
     break;
   }
   if (mode != this->toilet_adv_mode_) {
@@ -255,7 +267,11 @@ bool RemoteLink::parse_device(const esp32_ble_tracker::ESPBTDevice &device) {
   }
   if (this->pair_wait_aa_ && mode == 0xAA) {
     this->pair_wait_aa_ = false;
+    const PairTry &t = PAIR_TRIES[this->pair_try_ % PAIR_TRY_COUNT];
+    this->own_identity_ = t.own_identity && this->layout_known_;
     ESP_LOGI(TAG, LT("Pairing window of the toilet open (aa), ESP connects"));
+    ESP_LOGI(TAG, "Pairing try %u: identity %s, request %u ms after the read", this->pair_try_ + 1,
+             this->own_identity_ ? "of the real remote control" : "Sela", t.delay);
     this->hub_->parent()->set_auto_connect(true);
   }
   return false;
@@ -288,6 +304,8 @@ void RemoteLink::toilet_loop_(uint32_t now) {
              this->pair_wait_aa_ ? LT(" (toilet never sent aa: was it switched off and on?)") : LT(""));
     this->pair_toilet_until_ = 0;
     this->pair_wait_aa_ = false;
+    bool stored = false;
+    this->own_identity_ = this->identity_pref_.load(&stored) && stored && this->layout_known_;
     if (this->hub_ != nullptr && this->hub_->parent() != nullptr) this->hub_->parent()->set_auto_connect(true);
   }
 
@@ -297,7 +315,9 @@ void RemoteLink::toilet_loop_(uint32_t now) {
       this->pair_toilet_next_ != 0) {
     // The real remote control asks to pair ~0.5 s after connecting while the toilet discovers its services;
     // ESPHome's own service discovery (3 s) is not awaited
-    if (this->toilet_read_seen_ || static_cast<int32_t>(now - this->pair_toilet_next_) >= 0) {
+    const uint32_t from = this->toilet_read_at_ != 0 ? this->toilet_read_at_ : this->pair_toilet_next_;
+    const uint32_t due = from + PAIR_TRIES[this->pair_try_ % PAIR_TRY_COUNT].delay;
+    if (static_cast<int32_t>(now - due) >= 0) {
       this->pair_toilet_next_ = 0;  // one attempt per connection
       ESP_LOGI(TAG, LT("Pairing request to the toilet (%s)"),
                this->toilet_read_seen_ ? LT("after it read the device information") : LT("without read"));
@@ -348,6 +368,10 @@ bool RemoteLink::toilet_gap_event_(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_
   this->toilet_encrypted_ = true;
   this->toilet_enc_ok_ = true;
   const bool was_pairing = this->pair_toilet_until_ != 0;
+  if (was_pairing) {
+    this->identity_pref_.save(&this->own_identity_);  // the toilet expects the same identity from now on
+    global_preferences->sync();
+  }
   this->pair_toilet_until_ = 0;
   ESP_LOGI(TAG, LT("Toilet encrypted (%s)"), was_pairing ? LT("newly paired as remote control") : LT("stored key"));
   return true;
@@ -479,6 +503,7 @@ void RemoteLink::gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t g
       if (is_toilet) {
         this->toilet_conn_id_ = param->connect.conn_id;
         this->toilet_read_seen_ = false;
+        this->toilet_read_at_ = 0;
         if (this->pair_toilet_until_ != 0 && !this->pair_wait_aa_) this->pair_toilet_next_ = millis() + 600;
         ESP_LOGD(TAG, LT("GATT server: toilet connected (conn %u)"), param->connect.conn_id);
       }
@@ -501,25 +526,44 @@ void RemoteLink::gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t g
         this->toilet_encrypted_ = false;
         this->toilet_enc_requested_ = false;
         ESP_LOGD(TAG, LT("GATT server: toilet gone"));
+        if (this->pair_toilet_until_ != 0 && !this->pair_wait_aa_) {
+          // The toilet closes its pairing window with every connection: wait for the next one
+          this->pair_try_++;
+          this->pair_wait_aa_ = true;
+          this->toilet_adv_mode_ = -1;
+          if (this->hub_ != nullptr && this->hub_->parent() != nullptr) this->hub_->parent()->set_auto_connect(false);
+        }
       }
       return;
     }
     case ESP_GATTS_READ_EVT:
-      if (param->read.handle == this->gatts_handles_[0][4])
-        ESP_LOGI(TAG, LT("Toilet reads the model number: it recognizes the ESP as remote control"));
-      if (param->read.need_rsp) {
+      for (uint8_t i = 0; i < 7; i++) {
+        if (param->read.handle != this->gatts_handles_[0][2 + 2 * i]) continue;
+        const bool toilet = static_cast<int>(param->read.conn_id) == this->toilet_conn_id_;
+        if (i == 1 && toilet)
+          ESP_LOGI(TAG, LT("Toilet reads the model number: it recognizes the ESP as remote control"));
+        else
+          ESP_LOGD(TAG, "%s reads Device Information %u (offset %u)", toilet ? "Toilet" : "App", i,
+                   param->read.offset);
+        if (toilet && !this->toilet_read_seen_) {
+          this->toilet_read_seen_ = true;
+          this->toilet_read_at_ = millis();
+        }
+        if (!param->read.need_rsp) return;
+        const uint8_t *val = reinterpret_cast<const uint8_t *>(FW_STRING);
+        uint16_t total = sizeof(FW_STRING) - 1;
+        if (this->own_identity_ && toilet) {
+          val = this->layout_.dis[i];
+          total = this->layout_.dis_len[i];
+        }
         esp_gatt_rsp_t rsp{};
         rsp.attr_value.handle = param->read.handle;
         const uint16_t off = param->read.offset;
-        const uint16_t total = sizeof(FW_STRING) - 1;
         rsp.attr_value.offset = off;
         rsp.attr_value.len = off < total ? total - off : 0;
-        if (rsp.attr_value.len > 0) memcpy(rsp.attr_value.value, FW_STRING + off, rsp.attr_value.len);
+        if (rsp.attr_value.len > 0) memcpy(rsp.attr_value.value, val + off, rsp.attr_value.len);
         esp_ble_gatts_send_response(gatts_if, param->read.conn_id, param->read.trans_id, ESP_GATT_OK, &rsp);
-      }
-      for (uint8_t k = 1; k < 15; k++) {
-        if (param->read.handle == this->gatts_handles_[0][k])
-          this->toilet_read_seen_ = true;  // Device Information read
+        return;
       }
       return;
     case ESP_GATTS_WRITE_EVT: {
@@ -549,13 +593,14 @@ void RemoteLink::gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t g
       }
       for (const auto &f : FORWARDS) {
         if (h != this->gatts_handles_[f.svc][f.idx]) continue;
-        ESP_LOGV(TAG, LT("Toilet -> 0x%04x: %s"), f.remote_handle, hex_of(v, len).c_str());
-        if (this->gatt_open_ && this->encrypted_) {
+        const uint16_t remote_handle = this->handle_(f.attr);
+        ESP_LOGV(TAG, LT("Toilet -> 0x%04x: %s"), remote_handle, hex_of(v, len).c_str());
+        if (this->gatt_open_ && this->encrypted_ && remote_handle != 0) {
           if (f.with_response) {
-            esp_ble_gattc_write_char(this->gattc_if_, this->conn_id_, f.remote_handle, len, const_cast<uint8_t *>(v),
+            esp_ble_gattc_write_char(this->gattc_if_, this->conn_id_, remote_handle, len, const_cast<uint8_t *>(v),
                                      ESP_GATT_WRITE_TYPE_RSP, ESP_GATT_AUTH_REQ_NONE);
           } else {
-            this->write_cmd_(f.remote_handle, v, len);
+            this->write_cmd_(remote_handle, v, len);
           }
           this->last_activity_ = millis();
         }
@@ -579,9 +624,9 @@ void RemoteLink::send_to_app_(uint8_t notify_index, const uint8_t *data, uint16_
 
 void RemoteLink::forward_to_toilet_(uint16_t remote_handle, const uint8_t *data, uint16_t len) {
   uint16_t h = 0;
-  if (remote_handle == 0x001d && this->toilet_sub_buttons_)
+  if (remote_handle == this->handle_(RA_BUTTONS) && this->toilet_sub_buttons_)
     h = this->gatts_handles_[1][2];
-  else if (remote_handle == 0x0021 && this->toilet_sub_2_)
+  else if (remote_handle == this->handle_(RA_NOTIFY2) && this->toilet_sub_2_)
     h = this->gatts_handles_[2][2];
   if (h == 0 || this->toilet_conn_id_ < 0) return;
   esp_ble_gatts_set_attr_value(h, len, data);

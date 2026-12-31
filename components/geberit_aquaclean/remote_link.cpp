@@ -29,14 +29,7 @@ namespace esphome::geberit_aquaclean {
 
 static const char *const TAG = "geberit_aquaclean.remote";
 
-// GATT of the remote control
-static const uint16_t HANDLE_FIRMWARE = 0x0010;      // Device Information, firmware version
-static const uint16_t HANDLE_BUTTONS = 0x001d;       // read/notify: <code> <state>
-static const uint16_t HANDLE_NOTIFY2 = 0x0021;       // read/notify, purpose unknown
-static const uint16_t HANDLE_CCCD_BUTTONS = 0x001e;  // button notifications on (after encryption)
-static const uint16_t HANDLE_CCCD_NOTIFY2 = 0x0022;  // notifications of 0x0021 on (the toilet does this first)
-static const uint16_t HANDLE_SCREEN = 0x0024;        // screen, write without response: <offset> <19 bytes>
-static const uint16_t HANDLE_STATUS = 0x002a;        // status bytes, only after pairing
+// GATT of the remote control: see remote_layout.cpp
 static const uint32_t OPEN_DELAY = 20;               // the toilet starts ~10 ms after connecting
 static const uint32_t CCCD2_DELAY = 600;             // the toilet enables 0x0022 ~0.6 s after 0x001e
 static const uint16_t REMOTE_APP_ID = 0x7A;          // own GATT client app (ESPHome clients count from 1)
@@ -70,6 +63,8 @@ static const size_t ADV_MODE_INDEX = 5;
 static const uint8_t ADV_MODE_NORMAL = 0x00;
 static const uint8_t ADV_MODE_PAIRING = 0xAA;
 static const size_t ADV_APP_INDEX = 7;
+static const size_t ADV_MODEL_INDEX = 8;
+static const size_t ADV_MODEL_LEN = 5;
 static const uint32_t APP_PAIR_MS = 60000;
 static const uint8_t SCAN_RSP_DATA[] = {
     0x0F, 0x09, 'G',  'e',  'b',  'e',  'r', 'i', 't', ' ', 'A', 'C', ' ', 'P', 'R', 'O',  // name
@@ -158,6 +153,7 @@ void RemoteLink::setup() {
     }
   }
   this->publish_addresses_();
+  this->layout_setup_();
 
   if (this->hub_ != nullptr)
     this->hub_->set_app_sink(
@@ -207,6 +203,14 @@ void RemoteLink::start_advertising_() {
     return;
   }
   this->adv_running_ = true;
+}
+
+void RemoteLink::set_toilet_model(const uint8_t *model) {
+  // Series in the manufacturer data ("14620" Mera Classic, "14622" Sela): advertise that of the real toilet
+  if (memcmp(adv_data + ADV_MODEL_INDEX, model, ADV_MODEL_LEN) == 0) return;
+  memcpy(adv_data + ADV_MODEL_INDEX, model, ADV_MODEL_LEN);
+  ESP_LOGI(TAG, "Advertising with the series of the toilet: %.5s", reinterpret_cast<const char *>(model));
+  if (this->adv_configured_) this->apply_adv_data_();
 }
 
 void RemoteLink::apply_adv_data_() {
@@ -330,10 +334,9 @@ void RemoteLink::loop() {
   // Enable 0x0022 a little after 0x001e, like the toilet; read the firmware once
   if (this->cccd2_due_ != 0 && static_cast<int32_t>(now - this->cccd2_due_) >= 0) {
     this->cccd2_due_ = 0;
-    this->write_cccd_(HANDLE_CCCD_NOTIFY2);
-    if (this->firmware_sensor_ != nullptr && !this->firmware_sensor_->has_state())
-      esp_ble_gattc_read_char(this->gattc_if_, this->conn_id_, HANDLE_FIRMWARE, ESP_GATT_AUTH_REQ_NONE);
+    this->write_cccd_(this->handle_(RA_CCCD_NOTIFY2));
   }
+  this->layout_loop_(now);
   // Safety net: the remote control closes the connection itself ~6 s after the last press
   if (now - this->last_activity_ >= this->idle_timeout_) {
     ESP_LOGD(TAG, LT("No button press for a while, closing the connection to the remote control"));
@@ -355,6 +358,8 @@ void RemoteLink::reset_link_() {
   this->session_started_ = false;
   this->buttons_cccd_written_ = false;
   this->cccd2_due_ = 0;
+  this->probe_at_ = 0;
+  this->probe_busy_since_ = 0;
   this->conn_id_ = 0xFFFF;
 }
 
@@ -417,13 +422,13 @@ void RemoteLink::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t g
       this->conn_id_ = param->open.conn_id;
       this->gatt_open_ = true;
       ESP_LOGD(TAG, LT("GATT open on the remote control (conn %u)"), this->conn_id_);
-      esp_ble_gattc_register_for_notify(this->gattc_if_, this->remote_bda_, HANDLE_BUTTONS);
-      esp_ble_gattc_register_for_notify(this->gattc_if_, this->remote_bda_, HANDLE_NOTIFY2);
+      esp_ble_gattc_register_for_notify(this->gattc_if_, this->remote_bda_, this->handle_(RA_BUTTONS));
+      esp_ble_gattc_register_for_notify(this->gattc_if_, this->remote_bda_, this->handle_(RA_NOTIFY2));
       if (this->encrypted_) {
         this->begin_session_();  // normal session: already encrypted with the stored key
       } else {
         // Not encrypted yet: probably pairing. The toilet enables 0x0022 first then.
-        this->write_cccd_(HANDLE_CCCD_NOTIFY2);
+        this->write_cccd_(this->handle_(RA_CCCD_NOTIFY2));
       }
       break;
     }
@@ -433,26 +438,15 @@ void RemoteLink::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t g
       const uint16_t h = param->write.handle;
       if (param->write.status != ESP_GATT_OK) {
         ESP_LOGW(TAG, LT("Write to 0x%04x failed: status 0x%02x"), h, param->write.status);
-        if (h == HANDLE_CCCD_BUTTONS) this->buttons_cccd_written_ = false;
+        if (h == this->handle_(RA_CCCD_BUTTONS)) this->buttons_cccd_written_ = false;
         break;
       }
-      if (h == HANDLE_CCCD_BUTTONS) ESP_LOGI(TAG, LT("Remote control ready, receiving buttons"));
+      if (h == this->handle_(RA_CCCD_BUTTONS)) ESP_LOGI(TAG, LT("Remote control ready, receiving buttons"));
       break;
     }
 
     case ESP_GATTC_READ_CHAR_EVT: {
-      if (param->read.conn_id != this->conn_id_ || param->read.handle != HANDLE_FIRMWARE) break;
-      if (param->read.status != ESP_GATT_OK) {
-        ESP_LOGW(TAG, LT("Reading firmware failed: %d"), param->read.status);
-        break;
-      }
-      std::string fw;
-      for (uint16_t i = 0; i < param->read.value_len; i++) {
-        char c = static_cast<char>(param->read.value[i]);
-        if (c >= 0x20 && c < 0x7f) fw += c;
-      }
-      ESP_LOGI(TAG, LT("Remote control firmware: %s"), fw.c_str());
-      if (this->firmware_sensor_ != nullptr) this->firmware_sensor_->publish_state(fw);
+      if (param->read.conn_id == this->conn_id_) this->layout_read_event_(param);
       break;
     }
 
@@ -461,7 +455,7 @@ void RemoteLink::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t g
       const uint8_t *v = param->notify.value;
       const uint16_t len = param->notify.value_len;
       if (this->is_passthrough()) this->forward_to_toilet_(param->notify.handle, v, len);
-      if (param->notify.handle == HANDLE_BUTTONS && len >= 2) this->on_button_(v[0], v[1]);
+      if (param->notify.handle == this->handle_(RA_BUTTONS) && len >= 2) this->on_button_(v[0], v[1]);
       break;
     }
 
@@ -572,18 +566,19 @@ void RemoteLink::begin_session_() {
   if (this->session_started_) return;
   this->session_started_ = true;
   // Enable buttons: the remote control waits for this (the toilet does it ~50 ms after encryption)
-  this->write_cccd_(HANDLE_CCCD_BUTTONS);
+  this->write_cccd_(this->handle_(RA_CCCD_BUTTONS));
   if (this->pairing_seen_) {
     // Finish pairing like the toilet: show "Pairing ok" and clear the status bytes
     ESP_LOGI(TAG, LT("Finishing pairing: Pairing ok"));
-    for (int i = 0; i < 3; i++) this->write_cmd_(HANDLE_SCREEN, SCREEN_PAIRING_OK[i], CHUNK_LEN[i]);
-    for (int i = 0; i < 3; i++) this->write_cmd_(HANDLE_STATUS, STATUS_ZERO[i], CHUNK_LEN[i]);
+    for (int i = 0; i < 3; i++) this->write_cmd_(this->handle_(RA_SCREEN), SCREEN_PAIRING_OK[i], CHUNK_LEN[i]);
+    for (int i = 0; i < 3; i++) this->write_cmd_(this->handle_(RA_STATUS), STATUS_ZERO[i], CHUNK_LEN[i]);
   }
   this->cccd2_due_ = millis() + CCCD2_DELAY;
+  if (!this->layout_known_) this->probe_at_ = millis() + 1500;
 }
 
 void RemoteLink::write_cccd_(uint16_t handle) {
-  if (handle == HANDLE_CCCD_BUTTONS) {
+  if (handle == this->handle_(RA_CCCD_BUTTONS)) {
     if (this->buttons_cccd_written_) return;
     this->buttons_cccd_written_ = true;
   }
@@ -632,6 +627,7 @@ void RemoteLink::restore_bond_() {
 
 void RemoteLink::unpair() {
   if (!this->has_remote_()) return;
+  this->layout_known_ = false;  // the next remote control may be another model
   esp_err_t err = esp_ble_remove_bond_device(this->remote_bda_);
   ESP_LOGI(TAG, LT("Bond with the remote control removed (%d)"), err);
   if (this->auto_remote_) {
