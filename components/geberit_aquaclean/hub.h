@@ -520,7 +520,7 @@ class AquaCleanHub : public Component, public ble_client::BLEClientNode {
   text_sensor::TextSensor *counters_sensor_{nullptr};
   sensor::Sensor *descaling_sensor_{nullptr};
   sensor::Sensor *shower_count_sensor_{nullptr};
-  std::map<uint8_t, binary_sensor::BinarySensor *> status_flags_;
+  std::map<uint16_t, binary_sensor::BinarySensor *> status_flags_;
   struct StatusEnum {
     text_sensor::TextSensor *sensor{nullptr};
     uint16_t idx{0};  // status id (or 0x100 registration)
